@@ -3,6 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from datetime import date, timedelta
+
+# In-memory restock orders store (resets on server restart)
+restock_orders: list = []
+_restock_counter = [1]
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -119,6 +124,40 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockRecommendation(BaseModel):
+    inventory_id: str
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity_on_hand: int
+    reorder_point: int
+    unit_cost: float
+    recommended_quantity: int
+    estimated_cost: float
+    priority: str  # "critical" | "high" | "normal"
+    reason: str
+
+class RestockOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    subtotal: float
+
+class RestockOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockOrderItem]
+    total_value: float
+    status: str
+    order_date: str
+    expected_delivery: str
+    lead_time_days: int
+
+class CreateRestockOrderRequest(BaseModel):
+    items: List[dict]
 
 # API endpoints
 @app.get("/")
@@ -303,6 +342,117 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restock/recommendations", response_model=List[RestockRecommendation])
+def get_restock_recommendations(budget: float = 50000.0):
+    """Return items to restock within the given budget.
+
+    Priority order: items below reorder point (most critical first),
+    then items with increasing demand forecasts.
+    Items are greedily selected until the budget is exhausted.
+    """
+    forecast_map = {f["item_sku"]: f for f in demand_forecasts}
+
+    priority_order = {"critical": 0, "high": 1, "normal": 2}
+    candidates = []
+
+    for item in inventory_items:
+        sku = item["sku"]
+        qty = item["quantity_on_hand"]
+        reorder = item["reorder_point"]
+        cost = item["unit_cost"]
+        forecast = forecast_map.get(sku)
+
+        below_reorder = qty < reorder
+
+        if below_reorder:
+            # Restock to 1.5x reorder point
+            recommended_qty = max(int(reorder * 1.5 - qty), 1)
+            priority = "critical" if qty <= reorder * 0.5 else "high"
+            reason = f"Below reorder point ({qty} on hand, {reorder} minimum)"
+            sort_score = (reorder - qty) / max(reorder, 1)
+        elif forecast and forecast["trend"] == "increasing":
+            gap = forecast["forecasted_demand"] - forecast["current_demand"]
+            if gap <= 0:
+                continue
+            recommended_qty = gap
+            priority = "normal"
+            reason = f"Increasing demand forecast (+{gap} units projected)"
+            sort_score = gap / max(forecast["current_demand"], 1) * 0.5
+        else:
+            continue
+
+        candidates.append({
+            "inventory_id": item["id"],
+            "sku": sku,
+            "name": item["name"],
+            "category": item["category"],
+            "warehouse": item["warehouse"],
+            "quantity_on_hand": qty,
+            "reorder_point": reorder,
+            "unit_cost": cost,
+            "recommended_quantity": recommended_qty,
+            "estimated_cost": round(recommended_qty * cost, 2),
+            "priority": priority,
+            "reason": reason,
+            "_sort_score": sort_score,
+        })
+
+    candidates.sort(key=lambda x: (priority_order[x["priority"]], -x["_sort_score"]))
+
+    # Greedily fill within budget
+    selected = []
+    remaining = budget
+    for c in candidates:
+        if c["estimated_cost"] <= remaining:
+            selected.append({k: v for k, v in c.items() if k != "_sort_score"})
+            remaining -= c["estimated_cost"]
+
+    return selected
+
+
+@app.get("/api/restock/orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """Get all submitted restocking orders."""
+    return restock_orders
+
+
+@app.post("/api/restock/orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Submit a restocking order. Delivery is always 7 days from today."""
+    today = date.today()
+    delivery = today + timedelta(days=7)
+
+    order_num = _restock_counter[0]
+    _restock_counter[0] += 1
+
+    items = []
+    total = 0.0
+    for item_data in request.items:
+        subtotal = round(item_data["quantity"] * item_data["unit_cost"], 2)
+        items.append({
+            "sku": item_data["sku"],
+            "name": item_data["name"],
+            "quantity": item_data["quantity"],
+            "unit_cost": item_data["unit_cost"],
+            "subtotal": subtotal,
+        })
+        total += subtotal
+
+    order = {
+        "id": f"RST-{order_num:04d}",
+        "order_number": f"RST-{today.strftime('%Y%m%d')}-{order_num:03d}",
+        "items": items,
+        "total_value": round(total, 2),
+        "status": "Submitted",
+        "order_date": today.isoformat(),
+        "expected_delivery": delivery.isoformat(),
+        "lead_time_days": 7,
+    }
+
+    restock_orders.insert(0, order)
+    return order
+
 
 if __name__ == "__main__":
     import uvicorn
